@@ -1,0 +1,13 @@
+# Legacy LSS training and evaluation on CPython 3.7 (Linux x86-64).
+tensorflow==1.15.5
+Keras==2.2.4
+numpy==1.18.5
+scipy==1.7.3
+h5py==2.10.0
+protobuf==3.20.3
+matplotlib==3.4.3
+Pillow==9.5.0
+scikit-image==0.18.3
+scikit-learn==0.24.2
+imageio==2.31.2
+GitPython==3.1.43

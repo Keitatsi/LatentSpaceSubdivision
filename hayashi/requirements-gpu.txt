@@ -1,0 +1,2 @@
+# CUDA 12.x wheel with CPython 3.8 support for the NVIDIA TensorFlow 1.15 environment.
+cupy-cuda12x==12.3.0

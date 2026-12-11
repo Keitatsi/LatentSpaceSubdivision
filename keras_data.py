@@ -26,6 +26,31 @@ def read_args_file(file_path):
             args[arg] = arg_value
     return args
 
+def _split_scene_paths(root, data_types, num_scenes, num_frames):
+    names = ['{}_{}.npz'.format(scene, frame)
+             for scene in range(num_scenes) for frame in range(num_frames)]
+    expected = set(names)
+    paths = []
+    for data_type in data_types:
+        directory = os.path.join(root, data_type[0])
+        try:
+            with os.scandir(directory) as entries:
+                available = {entry.name for entry in entries
+                             if entry.name in expected and entry.is_file()}
+        except FileNotFoundError as exc:
+            raise ValueError('Missing {} frame directory: {}'.format(data_type, directory)) from exc
+        # A shared filesystem may list fewer entries than it can open by exact name.
+        missing = [name for name in names
+                   if name not in available and not os.path.isfile(os.path.join(directory, name))]
+        if missing:
+            raise ValueError(
+                '{}: {} of {} expected {} frames are missing. First missing files: {}'.format(
+                    directory, len(missing), len(names), data_type, ', '.join(missing[:5])
+                )
+            )
+        paths.append([os.path.join(directory, name) for name in names])
+    return paths
+
 def copy_dataset_info(config):
     from shutil import copyfile
     copyfile( os.path.join(config.data_path, 'args.txt'), os.path.join(config.model_dir, 'data_args.txt') )
@@ -168,18 +193,26 @@ class BatchManager(object):
 
         self.is_3d = config.is_3d
         self.c_num = int(self.args['num_param'])
-
-        self.paths = [[] for _ in range(len(config.data_type))]
+        self.train_scene_count = (
+            int(self.args['num_train_scenes']) if 'num_train_scenes' in self.args else None
+        )
 
         assert self.c_num >= 2, ("At least >num_scenes<, and >num_frames< must be given")
         num_frames = int(self.args['num_frames'])
-        for i_d, data_type in enumerate(config.data_type):
-            self.paths[i_d] = sorted(glob("{}/{}/*".format(self.root, data_type[0])),
-                                        key=lambda path: int(os.path.basename(path).split('_')[0])*num_frames+\
-                                                int(os.path.basename(path).split('_')[1].split('.')[0]))
+        if self.train_scene_count is not None:
+            num_scenes = int(self.args['num_scenes'])
+            if not 0 < self.train_scene_count < num_scenes or not 1 <= sequence_length <= num_frames:
+                raise ValueError('Invalid training/validation scene counts or sequence length.')
+            paths_by_type = _split_scene_paths(self.root, config.data_type, num_scenes, num_frames)
+        else:
+            paths_by_type = []
+            for data_type in config.data_type:
+                paths_by_type.append(sorted(glob("{}/{}/*".format(self.root, data_type[0])),
+                                            key=lambda path: int(os.path.basename(path).split('_')[0])*num_frames+\
+                                                    int(os.path.basename(path).split('_')[1].split('.')[0])))
 
         # make tuple out of paths (e.g. [(v0, d0), (v1, d1)])
-        self.paths = list(zip(*self.paths))
+        self.paths = list(zip(*paths_by_type))
 
         self.num_samples = len(self.paths)
         #assert(self.num_samples > 0)
@@ -289,6 +322,8 @@ class BatchManager(object):
 
     #--------------------------------------------
     def validation_start_index(self, validation_split=0.1, file_based=True):
+        if self.train_scene_count is not None:
+            return self.train_scene_count * self.num_frames
         if file_based:
             return floor(self.num_samples * (1.0 - validation_split))
         else:
@@ -302,8 +337,12 @@ class BatchManager(object):
 
         scene_count = self.y_num[0]
         frame_count = self.y_num[1]
-        num_draws = scene_count * ( frame_count - self.sequence_length + 1)
-        num_draws = floor(num_draws * validation_split) if validation else floor(num_draws * (1.0 - validation_split))
+        if self.train_scene_count is not None:
+            scene_count = scene_count - self.train_scene_count if validation else self.train_scene_count
+            num_draws = scene_count * (frame_count - self.sequence_length + 1)
+        else:
+            num_draws = scene_count * (frame_count - self.sequence_length + 1)
+            num_draws = floor(num_draws * validation_split) if validation else floor(num_draws * (1.0 - validation_split))
         if self.use_tiles:
             num_draws *= self.tiles_per_sample
         return int(num_draws / batch_size)
@@ -313,19 +352,23 @@ class BatchManager(object):
         """ generator for use with keras __fit_generator__ function. runs in its own thread """
         assert self.dataset_valid, "Dataset was created with no samples..."
 
-        start_index = lambda: self.validation_start_index(validation_split) if validation else 0
-        index_cond = lambda idx: idx < self.num_samples if validation else idx < floor(self.num_samples * (1.0 - validation_split))
-
-        index = start_index()
+        boundary = self.validation_start_index(validation_split)
+        if self.train_scene_count is not None:
+            # Filter by the original scene before drawing shuffled windows.
+            belongs = self.random_indices >= boundary
+            indices = self.random_indices[belongs if validation else ~belongs]
+        else:
+            indices = self.random_indices[boundary:] if validation else self.random_indices[:boundary]
+        index = 0
 
         while True:
             x = []
             y = []
             while len(x) < batch_size:
-                if not index_cond(index):
-                    index = start_index()
+                if index >= len(indices):
+                    index = 0
 
-                random_idx = self.random_indices[index]
+                random_idx = indices[index]
                 if not self.sample_is_valid_for_timewindow(random_idx):
                     index += 1
                     continue

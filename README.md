@@ -25,6 +25,10 @@ We propose an end-to-end trained neural network architecture to robustly predict
 - [Paper, arXiv:2003.08723](https://arxiv.org/abs/2003.08723)
 - [Paper, published version, CGF](https://onlinelibrary.wiley.com/doi/epdf/10.1111/cgf.14097)
 
+## Moving-cylinder comparison
+
+The [Hayashi experiment](hayashi/README.md) compares FOM, POD–Galerkin, and LSS on a vertically moving cylinder wake.
+
 ## Prerequisites
 
 This installation guide focusses on Ubuntu 16.04 as a distribution. The process will however look very similar with other distributions, the main differences being the package manager and library package names.
