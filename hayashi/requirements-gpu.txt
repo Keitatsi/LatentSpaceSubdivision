@@ -1,2 +1,4 @@
 # CUDA 12.x wheel with CPython 3.8 support for the NVIDIA TensorFlow 1.15 environment.
 cupy-cuda12x==12.3.0
+# The 0.8.3 release provides a Linux x86-64 wheel for CPython 3.8.
+fastrlock==0.8.3; python_version < "3.9"

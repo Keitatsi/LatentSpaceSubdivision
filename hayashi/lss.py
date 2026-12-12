@@ -116,23 +116,28 @@ def normalize_fields(u, v, rho, scales):
 
 
 def decode_fields(fields, scales):
-    u, v, rho = fields[::-1].astype(np.float64).transpose(2, 0, 1)
-    return u * scales["velocity"], v * scales["velocity"], (rho + 1) * (0.5 * scales["density"])
+    u, v, *density = fields[::-1].astype(np.float64).transpose(2, 0, 1)
+    rho = (density[0] + 1) * (0.5 * scales["density"]) if density else None
+    return u * scales["velocity"], v * scales["velocity"], rho
 
 
-def predict(args):
-    if args.gpu_physics and args.gpu_id < 0:
+def load_prediction(dataset, checkpoint, gpu_id, gpu_physics):
+    if gpu_physics and gpu_id < 0:
         raise ValueError("--gpu-physics requires --gpu-id to select a GPU.")
-    manifest = read_manifest(args.dataset)
-    metadata = json.loads((args.checkpoint / "model.json").read_text())
+    manifest = read_manifest(dataset)
+    metadata = json.loads((checkpoint / "model.json").read_text())
     scales, options = metadata["scales"], metadata["network"]
-    if manifest != metadata["dataset"] or scales != read_scales(args.dataset):
+    if manifest != metadata["dataset"] or scales != read_scales(dataset):
         raise ValueError("The checkpoint was trained on a different dataset or normalization.")
-    if args.mode == "vel" and not options["ls_split"]:
+    network = build_network(dataset, checkpoint, options, gpu_id, training=False)
+    xp = cuda_module() if gpu_physics else np
+    network.model.load_weights(str(checkpoint / "best.weights.h5"))
+    return manifest, options, scales, network, xp
+
+
+def rollout(dataset, manifest, options, scales, network, xp, mode, *, timing_only=False):
+    if mode == "vel" and not options["ls_split"]:
         raise ValueError("Vel requires a checkpoint trained with nonzero ls_split.")
-    network = build_network(args.dataset, args.checkpoint, options, args.gpu_id, training=False)
-    xp = cuda_module() if args.gpu_physics else np
-    network.model.load_weights(str(args.checkpoint / "best.weights.h5"))
 
     def predict_batch(model, values):
         # The legacy Keras API takes and returns host arrays.
@@ -146,7 +151,7 @@ def predict(args):
 
     window, stride = options["w_num"], manifest["stride"]
     start, compare_steps = manifest["start_step"], set(manifest["compare_steps"])
-    with np.load(args.dataset / "history.npz") as history:
+    with np.load(dataset / "history.npz") as history:
         if not np.array_equal(history["steps"][-window:], np.arange(start - (window - 1) * stride, start + 1, stride)):
             raise ValueError("The FOM initial history does not match the network's prediction interval.")
         fields = [xp.asarray(history[key][-window:]) for key in ("u", "v", "rho", "yc", "vyc")]
@@ -159,25 +164,32 @@ def predict(args):
     # Build the Keras prediction functions before measuring the comparison window.
     predict_batch(predictor, latent[None])
     predict_batch(decoder, latent[-1:])
-    if args.gpu_physics and args.mode == "vel":
+    if xp is not np and mode == "vel":
         t0 = start * cfg.DT
         warm_mask = body.compute_mask(*body.compute_body_motion(t0 + cfg.DT)[:3], xp=xp)
         smoke_step(rho.copy(), fields[0][-1], fields[1][-1], warm_mask, t0 + cfg.DT)
     frames, elapsed = [], 0.0
+    feedback_seconds = 0.0
     tic = None
     for step in range(start + stride, max(compare_steps) + 1, stride):
         if tic is None:
             tic = synced_time(xp)
         motion = body.compute_body_motion(step * cfg.DT)
-        mask = body.compute_mask(*motion[:3], xp=xp)
+        if not timing_only:
+            mask = body.compute_mask(*motion[:3], xp=xp)
         next_latent = latent[-1] + predict_batch(predictor, latent[None])[0, -1]
         next_latent[-2:] = controls(motion[1], motion[4])
         decoded = predict_batch(decoder, next_latent[None])[0]
+        if timing_only:
+            decoded = decoded[..., :2]
         u, v, predicted_rho = decode_fields(decoded, scales)
         if not xp.isfinite(decoded).all():
             raise FloatingPointError(f"Nonfinite LSS prediction at FOM step {step}.")
 
-        if args.mode == "vel":
+        if mode == "vel":
+            if timing_only:
+                feedback_start = synced_time(xp)
+                mask = body.compute_mask(*motion[:3], xp=xp)
             # Hold the predicted end-of-interval velocity for the physical substeps.
             for substep in range(step - stride + 1, step):
                 t = substep * cfg.DT
@@ -187,6 +199,8 @@ def predict(args):
             encoded = predict_batch(encoder, normalize_fields(u, v, rho, scales)[None])[0]
             density_slice = slice(network.ls_split_idx, -2)
             next_latent[density_slice] = encoded[density_slice]
+            if timing_only:
+                feedback_seconds += synced_time(xp) - feedback_start
         else:
             rho = predicted_rho
         latent[:-1] = latent[1:].copy()
@@ -194,13 +208,23 @@ def predict(args):
         if step in compare_steps:
             elapsed += synced_time(xp) - tic
             tic = None
-            frames.append(frame(step, u, v, rho, motion, mask))
+            if not timing_only:
+                frames.append(frame(step, u, v, rho, motion, mask))
+
+    return frames, elapsed, init_seconds, feedback_seconds
+
+
+def predict(args):
+    manifest, options, scales, network, xp = load_prediction(
+        args.dataset, args.checkpoint, args.gpu_id, args.gpu_physics)
+    frames, elapsed, init_seconds, _ = rollout(
+        args.dataset, manifest, options, scales, network, xp, args.mode)
 
     output = args.output.with_suffix(".npz")
     output.parent.mkdir(parents=True, exist_ok=True)
     device = array_device_name(xp) if args.gpu_physics else device_name(args.gpu_id)
     smoke_backend = xp.__name__ if args.mode == "vel" else "network"
-    save_frames(output, frames, mode=args.mode, stride=stride, curl=options["use_curl"],
+    save_frames(output, frames, mode=args.mode, stride=manifest["stride"], curl=options["use_curl"],
                 ls_split=options["ls_split"], init_seconds=init_seconds,
                 checkpoint=str(args.checkpoint.resolve()),
                 **timing_metadata(elapsed, manifest, device, xp=xp, smoke_backend=smoke_backend))

@@ -44,9 +44,9 @@ python -m hayashi.compare data/hayashi_cylinder \
 
 既定は直接速度を出力する。`train` に `--curl` を指定すると流れ関数から速度をデコードする。同じ速度・濃度入力で分割損失の効果を見るには、新しいチェックポイントディレクトリに `--split 0` で学習して `--mode velden` で予測し、その NPZ を `hayashi.compare` の引数に加える。
 
-## adam の H200 で比較する
+## decmo の H100 または adam の H200 で比較する
 
-既存の `.venv/hayashi-h200` に入っている Python 3.8、NVIDIA TensorFlow 1.15、CUDA 12.1 のパッケージを使う。追加する CuPy は Python 3.8 用の CUDA 12.x ホイール。`nvidia-smi` で割り当てられた H200 を確認する。`CUDA_VISIBLE_DEVICES` が設定されている場合、`--gpu-id` はそのリスト内の0始まりの番号。1台だけ割り当てられている場合は `gpu_id=0` にする。 [CuPy 12.3.0 の配布ファイル](https://pypi.org/project/cupy-cuda12x/12.3.0/#files)
+NAS の既存環境 `.venv/hayashi-h200` に入っている Python 3.8、NVIDIA TensorFlow 1.15、CUDA 12.1 のパッケージを使う。CuPy とその依存パッケージ `fastrlock` は Python 3.8 用のホイールをインストールする。以下は decmo の GPU 0 の例。`nvidia-smi` の GPU 番号から UUID を取得し、その1台を選ぶ。すでに `CUDA_VISIBLE_DEVICES` で1台が割り当てられている環境では、その設定で `gpu_id=0` を使う。 [CuPy 12.3.0](https://pypi.org/project/cupy-cuda12x/12.3.0/#files) · [fastrlock 0.8.3](https://pypi.org/project/fastrlock/0.8.3/#files)
 
 ```bash
 cd /workspace/nas/LatentSpaceSubdivision
@@ -58,18 +58,20 @@ export LD_LIBRARY_PATH="$nvidia_libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export MPLBACKEND=Agg
 
 python --version
-python -m pip install -r hayashi/requirements-gpu.txt
+python -m pip install --only-binary=:all: -r hayashi/requirements-gpu.txt
 nvidia-smi --query-gpu=index,name,memory.used,utilization.gpu --format=csv
-printf 'CUDA_VISIBLE_DEVICES=%s\n' "${CUDA_VISIBLE_DEVICES-未設定}"
 
-gpu_id=2
-dataset=data/hayashi_cylinder_gpu
-checkpoint=log/hayashi_h200_gpu
+gpu_id=0
+dataset=data/hayashi_cylinder_h100
+checkpoint=log/hayashi_decmo_h100
 
-python -u -m hayashi.experiment check-gpu --gpu-id "$gpu_id"
+gpu_uuid=$(nvidia-smi -i 0 --query-gpu=uuid --format=csv,noheader) &&
+export CUDA_VISIBLE_DEVICES="$gpu_uuid" &&
+python -u -m hayashi.experiment check-gpu --gpu-id "$gpu_id" &&
+TF_FORCE_GPU_ALLOW_GROWTH=true python -c 'import tensorflow as tf; assert tf.test.is_gpu_available(cuda_only=True); print(tf.__version__)'
 ```
 
-`check-gpu` で圧力・速度・濃度・マスクの5ステップ、POD の SVD と縮約系の線形ソルバーを確認してから、同じターミナルで続ける。`dataset` と `checkpoint` には新規のディレクトリを指定する。
+`check-gpu` で圧力・速度・濃度・マスクの5ステップ、POD の SVD と縮約系の線形ソルバーを確認する。TensorFlow が GPU を認識したら、同じターミナルで続ける。`dataset` と `checkpoint` には新規のディレクトリを指定する。
 
 ```bash
 python -u -m hayashi.experiment prepare "$dataset" --gpu-id "$gpu_id" --stride 10 --history-frames 2 &&
@@ -86,6 +88,33 @@ python -m hayashi.compare "$dataset" "$dataset/lss_vel.npz" "$dataset/lss_velden
 FOM の時間積分、POD の SVD・Galerkin 演算子・IBM テーブル・速度再構成と時間積分、Vel の煙の時間積分を CuPy で実行する。LSS のネットワークの学習と予測には TensorFlow を使う。LSS 予測の `--gpu-physics` は配列の正規化・復元・マスク計算と Vel の煙の積分も CUDA に載せる。`timing.json` の `array_backend` は4手法とも `cupy`、`smoke_backend` は VelDen が `network`、他の3手法が `cupy` になる。
 
 オンライン時間には GPU の処理完了までの待機と、旧 Keras API が必要とする NumPy 配列との転送を含める。FOM の初期履歴、POD の前処理、LSS 学習、ファイル保存、誤差集計、描画はオンライン時間の計測外。円柱の既知の運動から時刻ごとの制御量を求める処理、学習データの読み込みとバッチ生成、誤差集計・描画は CPU で行う。
+
+## 既存の実験で流速計算時間を測る
+
+decmo の GPU 0 を選んだ同じターミナルで、既存のデータセットと学習済み重みを指定する。再計測コマンド1本で、結果をターミナルと `comparison/velocity_timing.json` に出力する。従来の煙込みの時間は `comparison/timing.json` にある。
+
+```bash
+python -u -m hayashi.benchmark_velocity data/hayashi_cylinder_h100 log/hayashi_decmo_h100 --gpu-id 0
+```
+
+全手法で、既存データセットの同じテスト区間（既定は `t=5000` から `t=12500`）の秒数を計測する。`velocity_speedup_vs_fom` は FOM の `velocity_seconds` を各手法の `velocity_seconds` で割った値。
+
+| 手法 | 流速計算時間の範囲 |
+| --- | --- |
+| FOM | 速度・圧力の時間積分。圧力の初期状態を再現するためテスト軌道を時刻0から進め、比較開始時刻から計測する。 |
+| POD–Galerkin | 縮約係数の積分と各ステップの格子速度の再構成。`coefficients_seconds` と `coefficients_speedup_vs_fom` は元のZIPに合わせて係数の積分だけを別走行で計測した値。 |
+| LSS Vel | 元の予測手順を再実行する。将来の予測に必要な煙の積分・再エンコードも実行し、その区間の時間 `smoke_feedback_seconds` を総時間から差し引く。 |
+| LSS VelDen | 同じデコーダーから速度と濃度が同時に出るため、速度を得るまでの時間にはネットワークの共同推論が入る。 |
+
+POD 基底・Galerkin 演算子・学習済み重み・初期履歴を再利用する。再計測は FOM のテスト軌道、POD の時間積分、LSS の予測だけを実行し、既存の予測ファイルや誤差集計はそのまま参照できる。
+
+Mac の CPU で FOM と POD–Galerkin を短時間計測する場合は、チェックポイントを省略し、`--steps` で比較区間の先頭だけを指定する。以下は `t=5000` から `t=5500` までの1000ステップを計測する例。圧力を復元するための FOM の冒頭から比較開始時刻までの積分は計測外。
+
+```bash
+VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MPLBACKEND=Agg \
+  python3 -u -m hayashi.benchmark_velocity data/hayashi_cylinder --steps 1000 \
+  --output data/hayashi_cylinder/comparison/velocity_timing_mac_cpu_1000.json
+```
 
 ## 実験条件と出力
 
